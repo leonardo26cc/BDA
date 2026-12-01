@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+*.py[cod]
+*.log
+logs/
+metastore_db/
+spark-warehouse/
+checkpoints/
+**/checkpoints/
+.metadata/
+**/_metadata/
+**/_spark_metadata/
+.ivy2/

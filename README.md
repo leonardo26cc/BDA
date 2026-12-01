@@ -1,97 +1,92 @@
-﻿# FríoSur Logística: telemetría con Kafka
+# Pipeline logístico con Spark SQL
 
-Práctica individual del módulo 5074. Prototipo de ingestión de telemetría frigorífica con Kafka 4.0 en modo KRaft.
+Práctica del módulo 5075: ETL por lotes desde HDFS y alertas térmicas desde Kafka. El CSV original se conserva en `datos/`.
 
 ## Entorno
-
-Un broker combinado (broker y controller) en KRaft, sin ZooKeeper, accesible desde el equipo anfitrión en `localhost:9092`. El topic `telemetria-frio` tiene tres particiones y factor de replicación 1.
-
-## Arranque
 
 Desde la raíz del proyecto:
 
 ```powershell
 docker compose -f compose.yml up -d
-docker logs kafka-lab04
+docker compose -f compose.yml ps
 ```
 
-Crear el topic y guardar la evidencia E1:
+Kafka usa `localhost:9092`, HDFS `hdfs://namenode:9000`, Spark Master `spark://spark-master:7077`, la Spark Master UI `http://localhost:8080` y la UI de una aplicación activa `http://localhost:4040`.
+
+## Batch
+
+Crear las rutas HDFS e ingerir el CSV:
 
 ```powershell
-docker exec kafka-lab04 /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --create --topic telemetria-frio --partitions 3 --replication-factor 1
-docker exec kafka-lab04 /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --describe --topic telemetria-frio | Tee-Object evidencias/E1_topic_describe.txt
+docker exec lab05-namenode hdfs dfs -mkdir -p /datos/raw /datos/curated /datos/alertas_termicas /checkpoints/alertas_termicas
+docker exec lab05-namenode hdfs dfs -put -f /workspace/datos/telemetria_envios.csv /datos/raw/
 ```
 
-Instalar el cliente Python:
+Ejecutar el ETL Spark SQL:
 
 ```powershell
-py -m venv .venv
-.\.venv\Scripts\Activate.ps1
-pip install -r requirements.txt
+docker exec lab05-namenode hdfs dfs -rm -r -f /datos/curated/resumen_rutas
+docker exec lab05-spark-master /opt/spark/bin/spark-sql --master spark://spark-master:7077 --conf spark.driver.host=spark-master --conf spark.driver.bindAddress=0.0.0.0 --conf spark.driver.memory=512m --conf spark.executor.instances=1 --conf spark.executor.memory=512m --conf spark.executor.cores=1 --conf spark.hadoop.fs.defaultFS=hdfs://namenode:9000 --conf spark.hadoop.dfs.replication=1 -f /workspace/sql/etl_logistica.sql
+docker exec lab05-namenode hdfs dfs -ls -R /datos/curated/resumen_rutas
 ```
 
-Antes de repetir la prueba, vaciar el registro anterior y reiniciar el broker para tener topic y offsets limpios:
+`etl_logistica.sql` crea la vista CSV, excluye temperaturas nulas y retrasos negativos, agrega por ruta y zona, guarda Parquet particionado por zona y muestra `EXPLAIN EXTENDED`. En esta ejecución, de 500 filas quedaron 450 y se generaron 13 agregados en las cinco zonas. Catalyst podó columnas, empujó filtros a la lectura CSV y usó `Exchange hashpartitioning(id_ruta, zona)` para el shuffle de la agregación.
+
+## Streaming
+
+Crear el topic y arrancar la consulta en una terminal:
 
 ```powershell
-Clear-Content evidencias/alertas_detectadas.log -ErrorAction SilentlyContinue
-docker compose -f compose.yml down -v
-docker compose -f compose.yml up -d
+docker exec lab05-kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --create --if-not-exists --topic telemetria-sensores --partitions 3 --replication-factor 1
+docker exec -it lab05-spark-master /opt/spark/bin/spark-submit --master spark://spark-master:7077 --packages org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.3 --conf spark.jars.ivy=/tmp/spark-ivy --conf spark.driver.host=spark-master --conf spark.driver.bindAddress=0.0.0.0 --conf spark.driver.memory=512m --conf spark.executor.instances=1 --conf spark.executor.memory=512m --conf spark.executor.cores=1 --conf spark.hadoop.fs.defaultFS=hdfs://namenode:9000 --conf spark.hadoop.dfs.replication=1 /workspace/src/streaming_alertas_sql.py
 ```
 
-Crear de nuevo el topic con los comandos anteriores. En dos terminales, iniciar los consumidores:
+En otra terminal, abrir el productor Kafka:
 
 ```powershell
-$env:KAFKA_CLIENT_ID = "consumidor-A"
-python src/consumidor_alertas.py
+docker exec -it lab05-kafka /opt/kafka/bin/kafka-console-producer.sh --bootstrap-server localhost:9092 --topic telemetria-sensores
 ```
 
-En la segunda terminal:
+Enviar estos seis JSON, pulsando Enter después de cada uno:
+
+```json
+{"id_envio":"LAB-001","id_ruta":"RUTA-A","temperatura_c":4.2,"marca_tiempo":"2026-12-01T17:05:00Z"}
+{"id_envio":"LAB-002","id_ruta":"RUTA-A","temperatura_c":9.4,"marca_tiempo":"2026-12-01T17:05:05Z"}
+{"id_envio":"LAB-003","id_ruta":"RUTA-B","temperatura_c":6.1,"marca_tiempo":"2026-12-01T17:05:10Z"}
+{"id_envio":"LAB-004","id_ruta":"RUTA-B","temperatura_c":10.7,"marca_tiempo":"2026-12-01T17:05:15Z"}
+{"id_envio":"LAB-005","id_ruta":"RUTA-C","temperatura_c":2.8,"marca_tiempo":"2026-12-01T17:05:20Z"}
+{"id_envio":"LAB-006","id_ruta":"RUTA-C","temperatura_c":7.9,"marca_tiempo":"2026-12-01T17:05:25Z"}
+```
+
+Detener la consulta con Ctrl+C. Mientras está detenida, iniciar otro productor y enviar dos alertas:
+
+```json
+{"id_envio":"LAB-007","id_ruta":"RUTA-D","temperatura_c":9.2,"marca_tiempo":"2026-12-01T17:06:00Z"}
+{"id_envio":"LAB-008","id_ruta":"RUTA-D","temperatura_c":15.4,"marca_tiempo":"2026-12-01T17:06:05Z"}
+```
+
+Volver a ejecutar `spark-submit` con el mismo checkpoint. Consultar el resultado y el checkpoint:
 
 ```powershell
-$env:KAFKA_CLIENT_ID = "consumidor-B"
-python src/consumidor_alertas.py
+docker exec lab05-namenode hdfs dfs -ls -R /datos/alertas_termicas
+docker exec lab05-namenode hdfs dfs -ls -R /checkpoints/alertas_termicas
+docker exec lab05-spark-master /opt/spark/bin/spark-sql --master spark://spark-master:7077 --conf spark.driver.host=spark-master --conf spark.driver.bindAddress=0.0.0.0 --conf spark.driver.memory=512m --conf spark.executor.instances=1 --conf spark.executor.memory=512m --conf spark.executor.cores=1 --conf spark.hadoop.fs.defaultFS=hdfs://namenode:9000 --conf spark.hadoop.dfs.replication=1 -e 'SELECT COUNT(*) FROM parquet.`hdfs://namenode:9000/datos/alertas_termicas`'
 ```
 
-Antes de iniciar el productor, guardar la asignación inicial en E3-A:
+El checkpoint mantiene los offsets procesados al reiniciar. Las alertas que llegaron mientras Spark estaba detenido se incorporan al Parquet al reanudar la misma consulta [2], [3]. La prueba base produce cuatro alertas. En la sesión usada para capturar evidencias se añadieron mensajes con identificadores distintos; la salida actual contiene 12 alertas únicas y el checkpoint registra los lotes hasta el 6.
 
-```powershell
-docker exec kafka-lab04 /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --describe --group grupo-alertas-frio | Tee-Object evidencias/E3A_group_antes_fallo.txt
-```
+## Análisis
 
-En una tercera terminal, iniciar el productor y guardar su salida completa en E2:
+El filtro de calidad elimina filas incompletas o con retraso imposible antes de agregar. La agregación por ruta y zona requiere redistribuir filas por clave (shuffle); Parquet particionado por zona facilita lecturas posteriores de una zona concreta. Catalyst permite comprobar en el plan físico el filtrado y la agregación [1].
 
-```powershell
-python src/productor_frio.py | Tee-Object evidencias/E2_productor_salida.txt
-```
-
-Cuando se hayan enviado entre 25 y 30 eventos, detener el consumidor A con Ctrl+C. Tras acabar el productor y esperar al reequilibrio, guardar la salida del grupo en E3-B. Debe quedar un solo consumidor con las tres particiones y `LAG` igual a 0:
-
-```powershell
-docker exec kafka-lab04 /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --describe --group grupo-alertas-frio | Tee-Object evidencias/E3B_group_despues_fallo.txt
-```
-
-Detener el consumidor B con Ctrl+C. El productor emite 60 eventos y 8 anomalías. E4 es `evidencias/alertas_detectadas.log`; debe contener 8 líneas. Los consumidores escriben y vacían el registro de alerta antes de confirmar el offset.
-
-## Análisis arquitectónico
-
-Kafka evita crear un fichero HDFS por cada vehículo y minuto. Cada partición mantiene un log append-only dividido en segmentos, reduciendo los pequeños ficheros y metadatos que el NameNode debe gestionar. Kafka conserva eventos durante el periodo de retención configurado; no sustituye HDFS para almacenamiento histórico de largo plazo [1], [5].
-
-La clave `vehiculo` envía todos los eventos de un camión a una única partición, donde Kafka conserva el orden. Sin clave, los eventos pueden distribuirse entre particiones y se pierde ese orden por vehículo. Un grupo con cuatro consumidores y tres particiones dejaría una instancia sin asignación, ya que cada partición solo puede pertenecer a un consumidor del mismo grupo [1], [6].
-
-Para que el anfitrión use `localhost:9092` y Spark use `kafka:9092`, se separarían los puertos internos: `KAFKA_LISTENERS=EXTERNAL://:9093,INTERNAL://:9092,CONTROLLER://:9094` y `KAFKA_ADVERTISED_LISTENERS=EXTERNAL://localhost:9092,INTERNAL://kafka:9092`. Compose publicaría `9092:9093`; además se definirían los tres protocolos en `KAFKA_LISTENER_SECURITY_PROTOCOL_MAP` y `INTERNAL` en `KAFKA_INTER_BROKER_LISTENER_NAME` [2], [7].
+En streaming, Spark lee Kafka como fuente, expone el valor JSON en `kafka_raw` y aplica parseo y filtro en SQL. La UI de la aplicación muestra el DAG, la línea temporal, las tareas y las métricas de shuffle [4]. El informe con evidencias y capturas está en [`docs/informe_evidencias.pdf`](docs/informe_evidencias.pdf).
 
 ## Referencias
 
-[1] Apache Software Foundation, “Basic Kafka Operations,” Apache Kafka 4.0 Documentation, [en línea]. Disponible en: https://kafka.apache.org/40/operations/basic-kafka-operations/.
+[1] Apache Software Foundation, “Spark SQL, DataFrames and Datasets Guide,” *Spark 3.5.6 Documentation*. [Online]. Available: https://spark.apache.org/docs/3.5.6/sql-programming-guide.html.
 
-[2] Apache Software Foundation, “Apache Kafka Docker Image,” Docker Hub, [en línea]. Disponible en: https://hub.docker.com/r/apache/kafka.
+[2] Apache Software Foundation, “Structured Streaming Programming Guide,” *Spark 3.5.6 Documentation*. [Online]. Available: https://spark.apache.org/docs/3.5.6/structured-streaming-programming-guide.html.
 
-[3] Apache Software Foundation, “KRaft,” Apache Kafka 4.0 Documentation, [en línea]. Disponible en: https://kafka.apache.org/40/operations/kraft/.
+[3] Apache Software Foundation, “Structured Streaming + Kafka Integration Guide (Kafka broker version 0.10.0 or higher),” *Spark 3.5.6 Documentation*. [Online]. Available: https://spark.apache.org/docs/3.5.6/structured-streaming-kafka-integration.html.
 
-[4] “kafka-python-ng 2.2.3,” Python Package Index, [en línea]. Disponible en: https://pypi.org/project/kafka-python-ng/2.2.3/.
-
-[5] Apache Software Foundation, “HDFS Architecture,” Apache Hadoop Documentation, [en línea]. Disponible en: https://hadoop.apache.org/docs/stable/hadoop-project-dist/hadoop-hdfs/HdfsDesign.html.
-
-[6] Apache Software Foundation, “Producer Configs,” Apache Kafka 4.0 Documentation, [en línea]. Disponible en: https://kafka.apache.org/40/configuration/producer-configs/.
-
-[7] Apache Software Foundation, “Broker Configs: listeners and advertised.listeners,” Apache Kafka 4.0 Documentation, [en línea]. Disponible en: https://kafka.apache.org/40/configuration/broker-configs/.
+[4] Apache Software Foundation, “Web UI,” *Spark 3.5.6 Documentation*. [Online]. Available: https://spark.apache.org/docs/3.5.6/web-ui.html.
